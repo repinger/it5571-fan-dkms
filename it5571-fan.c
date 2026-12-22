@@ -13,7 +13,6 @@
  * or suspending cancels refreshes and returns control to the EC.
  */
 
-#include <linux/cleanup.h>
 #include <linux/devm-helpers.h>
 #include <linux/dmi.h>
 #include <linux/err.h>
@@ -187,10 +186,12 @@ static void it5571_fan_refresh(struct work_struct *work)
 	const struct it5571_fan_config *cfg = data->cfg;
 	int i;
 
-	guard(mutex)(&data->lock);
+	mutex_lock(&data->lock);
 
-	if (!any_manual_locked(data))
+	if (!any_manual_locked(data)) {
+		mutex_unlock(&data->lock);
 		return;
+	}
 
 	if (request_muxed_region(cfg->sio_port, 2, DRVNAME)) {
 		for (i = 0; i < cfg->fan_count; i++) {
@@ -202,6 +203,7 @@ static void it5571_fan_refresh(struct work_struct *work)
 	}
 
 	schedule_delayed_work(&data->refresh_work, msecs_to_jiffies(cfg->refresh_ms));
+	mutex_unlock(&data->lock);
 }
 
 static int it5571_fan_read(struct device *dev, enum hwmon_sensor_types type,
@@ -225,19 +227,22 @@ static int it5571_fan_read(struct device *dev, enum hwmon_sensor_types type,
 	}
 	case hwmon_pwm:
 		if (attr == hwmon_pwm_enable) {
-			guard(mutex)(&data->lock);
+			mutex_lock(&data->lock);
 			*val = data->manual[channel] ? 1 : 2;
+			mutex_unlock(&data->lock);
 			return 0;
 		}
 		if (attr == hwmon_pwm_input) {
 			u8 dcr;
 
-			guard(mutex)(&data->lock);
+			mutex_lock(&data->lock);
 			if (data->manual[channel]) {
 				*val = data->pwm[channel];
+				mutex_unlock(&data->lock);
 				return 0;
 			}
 			ret = i2ec_read_u8(cfg->sio_port, cfg->dcr_reg[channel], &dcr);
+			mutex_unlock(&data->lock);
 			if (ret)
 				return ret;
 			*val = dcr_to_pwm(cfg, dcr);
@@ -262,16 +267,17 @@ static int it5571_fan_write(struct device *dev, enum hwmon_sensor_types type,
 	if (attr == hwmon_pwm_input) {
 		if (val < 0 || val > PWM_MAX)
 			return -EINVAL;
-		guard(mutex)(&data->lock);
-		if (data->manual[channel]) {
+		ret = 0;
+		mutex_lock(&data->lock);
+		if (data->manual[channel])
 			ret = i2ec_write_u8(cfg->sio_port, cfg->dcr_reg[channel],
 					    pwm_to_dcr(cfg, val));
-			if (ret)
-				return ret;
+		if (!ret) {
+			data->pwm[channel] = val;
+			data->pwm_valid[channel] = true;
 		}
-		data->pwm[channel] = val;
-		data->pwm_valid[channel] = true;
-		return 0;
+		mutex_unlock(&data->lock);
+		return ret;
 	}
 
 	if (attr == hwmon_pwm_enable) {
@@ -281,12 +287,13 @@ static int it5571_fan_write(struct device *dev, enum hwmon_sensor_types type,
 		if (val != 1 && val != 2)
 			return -EINVAL;
 
-		guard(mutex)(&data->lock);
+		mutex_lock(&data->lock);
 		if (val == 2) {
 			data->manual[channel] = false;
 			if (cfg->refresh_ms && !any_manual_locked(data))
 				cancel_delayed_work(&data->refresh_work);
-			return 0;
+			ret = 0;
+			goto out_unlock;
 		}
 
 		if (!data->pwm_valid[channel]) {
@@ -294,7 +301,7 @@ static int it5571_fan_write(struct device *dev, enum hwmon_sensor_types type,
 
 			ret = i2ec_read_u8(cfg->sio_port, cfg->dcr_reg[channel], &cur_dcr);
 			if (ret)
-				return ret;
+				goto out_unlock;
 			pwm = dcr_to_pwm(cfg, cur_dcr);
 		} else {
 			pwm = data->pwm[channel];
@@ -303,7 +310,7 @@ static int it5571_fan_write(struct device *dev, enum hwmon_sensor_types type,
 		ret = i2ec_write_u8(cfg->sio_port, cfg->dcr_reg[channel],
 				    pwm_to_dcr(cfg, pwm));
 		if (ret)
-			return ret;
+			goto out_unlock;
 
 		was_any = any_manual_locked(data);
 		data->pwm[channel] = pwm;
@@ -312,7 +319,9 @@ static int it5571_fan_write(struct device *dev, enum hwmon_sensor_types type,
 		if (cfg->refresh_ms && !was_any)
 			schedule_delayed_work(&data->refresh_work,
 					      msecs_to_jiffies(cfg->refresh_ms));
-		return 0;
+out_unlock:
+		mutex_unlock(&data->lock);
+		return ret;
 	}
 
 	return -EOPNOTSUPP;
@@ -345,7 +354,7 @@ static const struct hwmon_ops it5571_fan_hwmon_ops = {
 	.write = it5571_fan_write,
 };
 
-static const struct hwmon_channel_info * const it5571_fan_info[] = {
+static const struct hwmon_channel_info *it5571_fan_info[] = {
 	HWMON_CHANNEL_INFO(fan,
 			   HWMON_F_INPUT, HWMON_F_INPUT,
 			   HWMON_F_INPUT, HWMON_F_INPUT),
@@ -377,6 +386,11 @@ static int it5571_fan_check_chip(u16 port)
 
 static const struct it5571_fan_config *it5571_fan_cfg;
 
+static void it5571_fan_mutex_destroy(void *lock)
+{
+	mutex_destroy(lock);
+}
+
 static int it5571_fan_probe(struct platform_device *pdev)
 {
 	struct it5571_fan_data *data;
@@ -388,9 +402,14 @@ static int it5571_fan_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	data->cfg = it5571_fan_cfg;
-	ret = devm_mutex_init(&pdev->dev, &data->lock);
-	if (ret)
-		return ret;
+	mutex_init(&data->lock);
+	if (IS_ENABLED(CONFIG_DEBUG_MUTEXES)) {
+		ret = devm_add_action_or_reset(&pdev->dev,
+					       it5571_fan_mutex_destroy,
+					       &data->lock);
+		if (ret)
+			return ret;
+	}
 
 	ret = devm_delayed_work_autocancel(&pdev->dev, &data->refresh_work,
 					   it5571_fan_refresh);
@@ -418,8 +437,9 @@ static int it5571_fan_resume(struct device *dev)
 	struct it5571_fan_data *data = dev_get_drvdata(dev);
 	bool any_manual;
 
-	scoped_guard(mutex, &data->lock)
-		any_manual = any_manual_locked(data);
+	mutex_lock(&data->lock);
+	any_manual = any_manual_locked(data);
+	mutex_unlock(&data->lock);
 
 	if (data->cfg->refresh_ms && any_manual)
 		schedule_delayed_work(&data->refresh_work, 0);

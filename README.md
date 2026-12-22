@@ -4,6 +4,8 @@ Out-of-tree DKMS package for the `it5571-fan` hwmon driver (ITE IT5571 EC fan RP
 
 ## Supported systems
 
+Requires Linux 5.17 or newer with matching kernel headers installed.
+
 DMI-matched boards:
 - Lenovo IdeaPad Pro 5 14IRH8 (`83AL`, board `LNVNB161216`)
 
